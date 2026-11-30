@@ -276,13 +276,15 @@ pub trait Tracer: Sized {
 impl Tracer for RethTracer {
     fn init_with_layers(self, mut layers: Layers) -> eyre::Result<TracingGuards> {
         // Configure stdout layer - reloadable if requested for runtime log level changes
-        if let Some(handle) = layers.stdout(
+        let (stdout_guard, handle) = layers.stdout(
             self.stdout.format,
             self.stdout.default_directive.parse()?,
             &self.stdout.filters,
             self.stdout.color,
             self.enable_reload,
-        )? {
+            std::io::stdout(),
+        )?;
+        if let Some(handle) = handle {
             install_log_handle(handle);
         }
 
@@ -320,7 +322,7 @@ impl Tracer for RethTracer {
         // so it's safe to ignore it
         let _ = tracing_subscriber::registry().with(layers.into_inner()).try_init();
 
-        Ok(TracingGuards::new(file_guard, chrome_guard))
+        Ok(TracingGuards::new(file_guard, chrome_guard).with_stdout(stdout_guard))
     }
 }
 
