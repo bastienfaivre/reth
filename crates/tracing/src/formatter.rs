@@ -31,8 +31,8 @@ impl LogFormat {
     /// * `filter` - A filter layer (either `EnvFilter` or a `reload::Layer` wrapping one).
     /// * `color` - An optional string that enables or disables ANSI color codes in the logs.
     /// * `show_target` - Whether to show the target module path in log output.
-    /// * `file_writer` - An optional [`NonBlocking`] writer for directing logs to a file. When
-    ///   `None`, logs are written to stdout.
+    /// * `writer` - An optional [`NonBlocking`] writer the logs are directed to. When `None`, logs
+    ///   are written to stdout on the thread that emits them.
     ///
     /// # Returns
     /// A `BoxedLayer<Registry>` that can be added to a tracing subscriber.
@@ -46,7 +46,7 @@ impl LogFormat {
         filter: F,
         color: Option<String>,
         show_target: bool,
-        file_writer: Option<NonBlocking>,
+        writer: Option<NonBlocking>,
     ) -> BoxedLayer<Registry>
     where
         F: Filter<Registry> + Send + Sync + 'static,
@@ -65,7 +65,7 @@ impl LogFormat {
                     .with_ansi(ansi)
                     .with_target(target)
                     .with_thread_ids(thread_ids);
-                if let Some(writer) = file_writer {
+                if let Some(writer) = writer {
                     layer.with_writer(writer).with_filter(filter).boxed()
                 } else {
                     layer.with_filter(filter).boxed()
@@ -73,7 +73,7 @@ impl LogFormat {
             }
             Self::LogFmt => {
                 let layer = tracing_logfmt::builder().with_thread_ids(thread_ids).layer();
-                if let Some(writer) = file_writer {
+                if let Some(writer) = writer {
                     layer.with_writer(writer).with_filter(filter).boxed()
                 } else {
                     layer.with_filter(filter).boxed()
@@ -84,7 +84,7 @@ impl LogFormat {
                     .with_ansi(ansi)
                     .with_target(target)
                     .with_thread_ids(thread_ids);
-                if let Some(writer) = file_writer {
+                if let Some(writer) = writer {
                     layer.with_writer(writer).with_filter(filter).boxed()
                 } else {
                     layer.with_filter(filter).boxed()

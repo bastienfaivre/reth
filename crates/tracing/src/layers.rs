@@ -6,9 +6,10 @@ use reth_tracing_otlp::{span_layer, OtlpConfig};
 use std::{
     fmt,
     fs::File,
+    io::Write,
     path::{Path, PathBuf},
 };
-use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::{filter::Directive, reload, EnvFilter, Layer, Registry};
 
 /// A worker guard returned by the file layer.
@@ -17,11 +18,19 @@ use tracing_subscriber::{filter::Directive, reload, EnvFilter, Layer, Registry};
 ///  belongs to.
 pub type FileWorkerGuard = tracing_appender::non_blocking::WorkerGuard;
 
+/// Name of the thread that writes stdout records.
+///
+/// It differs from the `tracing-appender` default so that the stdout writer keeps its scheduling
+/// priority when `reth_tasks::utils::deprioritize_background_threads` deprioritizes the threads
+/// with that name.
+const STDOUT_WRITER_THREAD_NAME: &str = "log-stdout";
+
 /// Guards for tracing layers that must stay alive until shutdown.
 #[derive(Default)]
 pub struct TracingGuards {
     _file: Option<FileWorkerGuard>,
     _chrome: Option<tracing_chrome::FlushGuard>,
+    _stdout: Option<WorkerGuard>,
 }
 
 impl fmt::Debug for TracingGuards {
@@ -29,6 +38,7 @@ impl fmt::Debug for TracingGuards {
         f.debug_struct("TracingGuards")
             .field("file", &self._file.is_some())
             .field("chrome", &self._chrome.is_some())
+            .field("stdout", &self._stdout.is_some())
             .finish()
     }
 }
@@ -39,7 +49,14 @@ impl TracingGuards {
         file: Option<FileWorkerGuard>,
         chrome: Option<tracing_chrome::FlushGuard>,
     ) -> Self {
-        Self { _file: file, _chrome: chrome }
+        Self { _file: file, _chrome: chrome, _stdout: None }
+    }
+
+    /// Keeps the stdout writer alive until the guards drop. The drop waits up to about a second for
+    /// the writer to write the records it still buffers.
+    pub(crate) fn with_stdout(mut self, guard: WorkerGuard) -> Self {
+        self._stdout = Some(guard);
+        self
     }
 }
 
@@ -114,6 +131,12 @@ impl Layers {
 
     /// Adds a stdout layer with specified formatting and filtering.
     ///
+    /// Records are handed to a dedicated thread that writes them to `output`, so a slow reader
+    /// does not block the threads that log. Up to
+    /// [`DEFAULT_BUFFERED_LINES_LIMIT`](tracing_appender::non_blocking::DEFAULT_BUFFERED_LINES_LIMIT)
+    /// records are buffered; once the buffer is full, logging threads wait for space instead of
+    /// dropping records.
+    ///
     /// # Arguments
     /// * `format` - The log message format.
     /// * `default_directive` - Directive for the default logging level.
@@ -121,10 +144,14 @@ impl Layers {
     /// * `color` - Optional color configuration for the log messages.
     /// * `reloadable` - If true, wraps the filter in a reload layer so it can be changed at
     ///   runtime, and returns the reload handle.
+    /// * `output` - Where the records are written. [`RethTracer`](crate::RethTracer) passes
+    ///   [`std::io::stdout`].
     ///
     /// # Returns
-    /// An `eyre::Result` with an optional [`LogFilterReloadHandle`] (present when `reloadable` is
-    /// true).
+    /// An `eyre::Result` with the writer's worker guard and an optional [`LogFilterReloadHandle`]
+    /// (present when `reloadable` is true). Dropping the guard waits up to about a second for the
+    /// buffered records to be written. Records still buffered when the process exits, and records
+    /// emitted after the guard drops, are lost.
     pub(crate) fn stdout(
         &mut self,
         format: LogFormat,
@@ -132,8 +159,13 @@ impl Layers {
         filters: &str,
         color: Option<String>,
         reloadable: bool,
-    ) -> eyre::Result<Option<LogFilterReloadHandle>> {
+        output: impl Write + Send + 'static,
+    ) -> eyre::Result<(WorkerGuard, Option<LogFilterReloadHandle>)> {
         let filter = build_env_filter(Some(default_directive), filters)?;
+        let (writer, guard) = NonBlockingBuilder::default()
+            .lossy(false)
+            .thread_name(STDOUT_WRITER_THREAD_NAME)
+            .finish(output);
 
         // When reloadable, always show target since the user may switch to DEBUG/TRACE
         // at runtime via RPC — freezing target=false at init would hide module paths.
@@ -143,13 +175,13 @@ impl Layers {
 
         if reloadable {
             let (reloadable_filter, handle) = reload::Layer::new(filter);
-            let layer = format.apply(reloadable_filter, color, show_target, None);
+            let layer = format.apply(reloadable_filter, color, show_target, Some(writer));
             self.add_layer(layer);
-            Ok(Some(handle))
+            Ok((guard, Some(handle)))
         } else {
-            let layer = format.apply(filter, color, show_target, None);
+            let layer = format.apply(filter, color, show_target, Some(writer));
             self.add_layer(layer);
-            Ok(None)
+            Ok((guard, None))
         }
     }
 
@@ -362,4 +394,79 @@ fn build_env_filter(
         .try_fold(env_filter, |env_filter, directive| {
             Ok(env_filter.add_directive(directive.parse()?))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io,
+        sync::{mpsc, Arc, Mutex},
+    };
+    use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    const RECORDS: usize = 100;
+
+    /// Output that blocks its first write until released, then keeps everything written to it.
+    struct StalledOutput {
+        release: Option<mpsc::Receiver<()>>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for StalledOutput {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(release) = self.release.take() {
+                release.recv().expect("the test releases the output");
+            }
+            self.written.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stdout_buffers_records_while_the_output_stalls_and_flushes_them_on_drop() {
+        for reloadable in [false, true] {
+            let (release, release_rx) = mpsc::channel();
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let output = StalledOutput { release: Some(release_rx), written: Arc::clone(&written) };
+
+            let mut layers = Layers::new();
+            let (guard, handle) = layers
+                .stdout(
+                    LogFormat::Terminal,
+                    LevelFilter::INFO.into(),
+                    "stdout_test=info",
+                    None,
+                    reloadable,
+                    output,
+                )
+                .unwrap();
+            assert_eq!(handle.is_some(), reloadable);
+            let guards = TracingGuards::default().with_stdout(guard);
+
+            // Returns only if no record waits for the stalled output.
+            tracing::subscriber::with_default(
+                Registry::default().with(layers.into_inner()),
+                || {
+                    for record in 0..RECORDS {
+                        tracing::info!(target: "stdout_test", record);
+                    }
+                },
+            );
+
+            release.send(()).unwrap();
+            drop(guards);
+
+            let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            let records: Vec<_> =
+                written.lines().map(|line| line.rsplit_once(' ').unwrap().1).collect();
+            let expected: Vec<_> = (0..RECORDS).map(|record| format!("record={record}")).collect();
+            assert_eq!(records, expected, "reloadable: {reloadable}");
+        }
+    }
 }
