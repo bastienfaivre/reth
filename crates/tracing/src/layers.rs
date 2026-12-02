@@ -52,8 +52,8 @@ impl TracingGuards {
         Self { _file: file, _chrome: chrome, _stdout: None }
     }
 
-    /// Keeps the stdout writer alive until the guards drop, which flushes the records it still
-    /// buffers.
+    /// Keeps the stdout writer alive until the guards drop. The drop waits up to about a second for
+    /// the writer to write the records it still buffers.
     pub(crate) fn with_stdout(mut self, guard: WorkerGuard) -> Self {
         self._stdout = Some(guard);
         self
@@ -149,7 +149,9 @@ impl Layers {
     ///
     /// # Returns
     /// An `eyre::Result` with the writer's worker guard and an optional [`LogFilterReloadHandle`]
-    /// (present when `reloadable` is true). Dropping the guard flushes the buffered records.
+    /// (present when `reloadable` is true). Dropping the guard waits up to about a second for the
+    /// buffered records to be written. Records still buffered when the process exits, and records
+    /// emitted after the guard drops, are lost.
     pub(crate) fn stdout(
         &mut self,
         format: LogFormat,
